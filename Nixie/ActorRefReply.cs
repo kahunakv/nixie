@@ -173,7 +173,7 @@ public sealed class ActorRef<TActor, TRequest, TResponse> : IGenericActorRef, IA
     {
         TaskCompletionSource<TResponse?> promise = runner.SendAndTryDeliver(message, null, null);
 
-        using CancellationTokenSource timeoutCancellationTokenSource = new(timeout);
+        using CancellationTokenSource timeoutCancellationTokenSource = new(timeout, runner.TimeProvider);
 
         CancellationTokenRegistration registration = timeoutCancellationTokenSource.Token.Register(
             static (state, token) => ((TaskCompletionSource<TResponse?>)state!).TrySetCanceled(token),
@@ -226,7 +226,7 @@ public sealed class ActorRef<TActor, TRequest, TResponse> : IGenericActorRef, IA
     {
         TaskCompletionSource<TResponse?> promise = runner.SendAndTryDeliver(message, sender, null);
 
-        using CancellationTokenSource timeoutCancellationTokenSource = new(timeout);
+        using CancellationTokenSource timeoutCancellationTokenSource = new(timeout, runner.TimeProvider);
 
         CancellationTokenRegistration registration = timeoutCancellationTokenSource.Token.Register(
             static (state, token) => ((TaskCompletionSource<TResponse?>)state!).TrySetCanceled(token),
@@ -283,7 +283,7 @@ public sealed class ActorRef<TActor, TRequest, TResponse> : IGenericActorRef, IA
 
         TaskCompletionSource<TResponse?> promise = runner.SendAndTryDeliver(message, null, null);
 
-        using CancellationTokenSource timeoutCancellationTokenSource = new(timeout);
+        using CancellationTokenSource timeoutCancellationTokenSource = new(timeout, runner.TimeProvider);
 
         // A token that can never be cancelled contributes nothing to a linked source, so the timeout
         // source alone drives the wait and no linked source is created.

@@ -16,6 +16,13 @@ public sealed class ActorRunner<TActor, TRequest> : IThreadPoolWorkItem where TA
 
     private readonly ILogger? logger;
 
+    // Null when turns go to the thread pool (see ActorSystem.CustomDispatcher), so the default path makes
+    // no interface call.
+    private readonly IActorDispatcher? dispatcher;
+
+    // True when the dispatcher asks for one message (one batch for an aggregate actor) per turn.
+    private readonly bool oneMessagePerTurn;
+
     private readonly int? maxInboxSize;
 
     private readonly ConcurrentQueue<ActorMessage<TRequest>> inbox = new();
@@ -72,6 +79,8 @@ public sealed class ActorRunner<TActor, TRequest> : IThreadPoolWorkItem where TA
     public ActorRunner(ActorSystem actorSystem, ILogger? logger, string name, int? maxInboxSize = null)
     {
         this.actorSystem = actorSystem;
+        this.dispatcher = actorSystem.CustomDispatcher;
+        this.oneMessagePerTurn = actorSystem.Dispatcher.OneMessagePerTurn;
         this.logger = logger;
         this.maxInboxSize = maxInboxSize;
 
@@ -88,6 +97,17 @@ public sealed class ActorRunner<TActor, TRequest> : IThreadPoolWorkItem where TA
     void IThreadPoolWorkItem.Execute()
     {
         _ = DeliverMessages();
+    }
+
+    /// <summary>
+    /// Starts a new turn. The caller won the idle latch, so no other turn is queued or in progress.
+    /// </summary>
+    private void ScheduleTurn()
+    {
+        if (dispatcher is null)
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        else
+            dispatcher.Schedule(this);
     }
 
     /// <summary>
@@ -121,7 +141,7 @@ public sealed class ActorRunner<TActor, TRequest> : IThreadPoolWorkItem where TA
         // blocking the "fire-and-forget" sender. See IThreadPoolWorkItem.Execute for why the wakeup
         // avoids Task.Run.
         if (1 == Interlocked.Exchange(ref processing, 0))
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            ScheduleTurn();
 
         // If Shutdown() raced with the admission check above, the message may have been enqueued
         // after the shutdown sweep; sweep again so the pending count stays accurate.
@@ -187,7 +207,7 @@ public sealed class ActorRunner<TActor, TRequest> : IThreadPoolWorkItem where TA
 
         try
         {
-            await drained.Task.WaitAsync(maxWait);
+            await drained.Task.WaitAsync(maxWait, actorSystem.TimeProvider);
             drainedInTime = true;
         }
         catch (TimeoutException)
@@ -253,6 +273,9 @@ public sealed class ActorRunner<TActor, TRequest> : IThreadPoolWorkItem where TA
                         if (logger is not null && logger.IsEnabled(LogLevel.Error))
                             logger.LogError("[{Actor}] {Exception}: {Message}\n{StackTrace}", Name, ex.GetType().Name, ex.Message, ex.StackTrace);
                     }
+
+                    if (oneMessagePerTurn)
+                        break;
                 }
 
                 Interlocked.Exchange(ref processing, 1);
@@ -261,7 +284,17 @@ public sealed class ActorRunner<TActor, TRequest> : IThreadPoolWorkItem where TA
                     break;
 
                 if (Interlocked.Exchange(ref processing, 0) == 1)
+                {
+                    // One message per turn: give the rest of the mailbox to a new turn, so the dispatcher
+                    // can run other work first.
+                    if (oneMessagePerTurn)
+                    {
+                        ScheduleTurn();
+                        break;
+                    }
+
                     continue;
+                }
 
                 break;
             }

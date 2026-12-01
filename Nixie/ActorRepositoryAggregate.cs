@@ -1,6 +1,7 @@
 
 using System.Diagnostics.CodeAnalysis;
 using System.Collections.Concurrent;
+using Nixie.Utils;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -143,7 +144,7 @@ public sealed class ActorRepositoryAggregate<[DynamicallyAccessedMembers(Dynamic
         if (!string.IsNullOrEmpty(name))
             name = name.ToLowerInvariant();
         else
-            name = Guid.NewGuid().ToString();
+            name = actorSystem.NextActorName();
 
         int? maxInboxSize = options?.MaxInboxSize;
 
@@ -318,7 +319,7 @@ public sealed class ActorRepositoryAggregate<[DynamicallyAccessedMembers(Dynamic
         List<Task<bool>> tasks = new(actors.Count);
         List<string> names = new(actors.Count);
 
-        foreach (KeyValuePair<string, Lazy<(ActorRunnerAggregate<TActor, TRequest> runner, ActorRefAggregate<TActor, TRequest> actorRef)>> kv in actors)
+        foreach (KeyValuePair<string, Lazy<(ActorRunnerAggregate<TActor, TRequest> runner, ActorRefAggregate<TActor, TRequest> actorRef)>> kv in StableOrder.ByName(actors))
         {
             names.Add(kv.Key);
             tasks.Add(kv.Value.Value.runner.GracefulShutdown(maxWait).AsTask());
@@ -334,7 +335,7 @@ public sealed class ActorRepositoryAggregate<[DynamicallyAccessedMembers(Dynamic
 
     public void ShutdownAll()
     {
-        foreach (KeyValuePair<string, Lazy<(ActorRunnerAggregate<TActor, TRequest> runner, ActorRefAggregate<TActor, TRequest> actorRef)>> kv in actors)
+        foreach (KeyValuePair<string, Lazy<(ActorRunnerAggregate<TActor, TRequest> runner, ActorRefAggregate<TActor, TRequest> actorRef)>> kv in StableOrder.ByName(actors))
         {
             actors.TryRemove(kv.Key, out _);
 

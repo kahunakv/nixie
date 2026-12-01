@@ -18,6 +18,13 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
 
     private readonly ILogger? logger;
 
+    // Null when turns go to the thread pool (see ActorSystem.CustomDispatcher), so the default path makes
+    // no interface call.
+    private readonly IActorDispatcher? dispatcher;
+
+    // True when the dispatcher asks for one message (one batch for an aggregate actor) per turn.
+    private readonly bool oneMessagePerTurn;
+
     private readonly int? maxInboxSize;
 
     private readonly Func<object, bool>? isControlMessage;
@@ -76,6 +83,11 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
     public bool IsShutdown => shutdown == 0;
 
     /// <summary>
+    /// The clock of the actor system. The actor reference uses it for the timeouts of <c>Ask</c>.
+    /// </summary>
+    internal TimeProvider TimeProvider => actorSystem.TimeProvider;
+
+    /// <summary>
     /// Constructor
     /// </summary>
     /// <param name="actorSystem"></param>
@@ -84,6 +96,8 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
     public ActorRunner(ActorSystem actorSystem, ILogger? logger, string name, int? maxInboxSize = null, Func<object, bool>? isControlMessage = null)
     {
         this.actorSystem = actorSystem;
+        this.dispatcher = actorSystem.CustomDispatcher;
+        this.oneMessagePerTurn = actorSystem.Dispatcher.OneMessagePerTurn;
         this.logger = logger;
         this.maxInboxSize = maxInboxSize;
         this.isControlMessage = isControlMessage;
@@ -104,6 +118,17 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
     void IThreadPoolWorkItem.Execute()
     {
         _ = DeliverMessages();
+    }
+
+    /// <summary>
+    /// Starts a new turn. The caller won the idle latch, so no other turn is queued or in progress.
+    /// </summary>
+    private void ScheduleTurn()
+    {
+        if (dispatcher is null)
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        else
+            dispatcher.Schedule(this);
     }
 
     /// <summary>
@@ -188,7 +213,7 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
         }
 
         if (1 == Interlocked.Exchange(ref processing, 0))
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            ScheduleTurn();
 
         // If Shutdown() raced with the admission check above, the message may have been enqueued
         // after the shutdown sweep; sweep again so no admitted promise is left uncompleted.
@@ -289,7 +314,7 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
         }
 
         if (1 == Interlocked.Exchange(ref processing, 0))
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            ScheduleTurn();
 
         // If Shutdown() raced with the admission check above, the message may have been enqueued
         // after the shutdown sweep; sweep again so no admitted handle is left uncompleted.
@@ -342,7 +367,7 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
         }
 
         if (1 == Interlocked.Exchange(ref processing, 0))
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            ScheduleTurn();
 
         // If Shutdown() raced with the admission check above, the message may have been enqueued
         // after the shutdown sweep; sweep again so no queued message outlives the shutdown.
@@ -403,7 +428,7 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
             inbox.Enqueue(new(message, sender, promise));
 
         if (1 == Interlocked.Exchange(ref processing, 0))
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            ScheduleTurn();
 
         // If Shutdown() raced with the admission check above, the message may have been enqueued
         // after the shutdown sweep; sweep again so no admitted promise is left uncompleted
@@ -469,7 +494,7 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
             inbox.Enqueue(new(message, sender, handle));
 
         if (1 == Interlocked.Exchange(ref processing, 0))
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            ScheduleTurn();
 
         // If Shutdown() raced with the admission check above, the message may have been enqueued
         // after the shutdown sweep; sweep again so no admitted promise is left uncompleted
@@ -546,7 +571,7 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
 
         try
         {
-            await drained.Task.WaitAsync(maxWait);
+            await drained.Task.WaitAsync(maxWait, actorSystem.TimeProvider);
             drainedInTime = true;
         }
         catch (TimeoutException)
@@ -665,6 +690,9 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
 
                             logger.LogError("[{Actor}] {Exception}: {Message}\n{StackTrace}", Name, ex.GetType().Name, ex.Message, ex.StackTrace);
                     }
+
+                    if (oneMessagePerTurn)
+                        break;
                 }
 
                 Interlocked.Exchange(ref processing, 1);
@@ -673,7 +701,17 @@ public sealed class ActorRunner<TActor, TRequest, TResponse> : IThreadPoolWorkIt
                     break;
 
                 if (Interlocked.Exchange(ref processing, 0) == 1)
+                {
+                    // One message per turn: give the rest of the mailbox to a new turn, so the dispatcher
+                    // can run other work first.
+                    if (oneMessagePerTurn)
+                    {
+                        ScheduleTurn();
+                        break;
+                    }
+
                     continue;
+                }
 
                 break;
             }

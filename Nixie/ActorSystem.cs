@@ -1,5 +1,6 @@
 ﻿
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using Nixie.Actors;
 using Nixie.Utils;
 using Microsoft.Extensions.Logging;
@@ -20,6 +21,24 @@ public sealed class ActorSystem : IDisposable
 
     private readonly ConcurrentDictionary<Type, Lazy<IActorRepositoryRunnable>> repositories = new();
 
+    // The repositories in the order that they were created. Wait, GracefulShutdownAll and Dispose iterate
+    // this list, because the iteration order of the dictionary above changes from one process to the next.
+    // Lock on the list itself.
+    private readonly List<IActorRepositoryRunnable> repositoryOrder = [];
+
+    private readonly TimeProvider timeProvider;
+
+    private readonly IActorDispatcher dispatcher;
+
+    // Null when the dispatcher is the thread pool. A runner then queues its turn to the thread pool directly,
+    // with no interface call.
+    private readonly IActorDispatcher? customDispatcher;
+
+    // Null without a seed. Lock on the generator itself.
+    private readonly Random? seedSource;
+
+    private long actorNameSequence;
+
     /// <summary>
     /// Returns the reference to the nobody actor. This actor is used when a message is sent to an actor that doesn't exist.
     /// </summary>
@@ -31,17 +50,113 @@ public sealed class ActorSystem : IDisposable
     public ActorScheduler Scheduler => scheduler;
 
     /// <summary>
+    /// The clock for actor time: scheduler timers, <c>Ask</c> timeouts and graceful shutdown deadlines.
+    /// It is <see cref="System.TimeProvider.System"/> unless <see cref="ActorSystemOptions.TimeProvider"/> sets it.
+    /// </summary>
+    public TimeProvider TimeProvider => timeProvider;
+
+    /// <summary>
+    /// The dispatcher that runs actor turns. It is <see cref="ThreadPoolActorDispatcher.Instance"/> unless
+    /// <see cref="ActorSystemOptions.Dispatcher"/> sets it.
+    /// </summary>
+    public IActorDispatcher Dispatcher => dispatcher;
+
+    /// <summary>
+    /// The seed from <see cref="ActorSystemOptions.Seed"/>, or <c>null</c>.
+    /// </summary>
+    public int? Seed { get; }
+
+    /// <summary>
+    /// The dispatcher when it is not the thread pool, else <c>null</c>. Runners read it once, when they are created.
+    /// </summary>
+    internal IActorDispatcher? CustomDispatcher => customDispatcher;
+
+    /// <summary>
     /// Constructor
     /// </summary>
     /// <param name="serviceProvider"></param>
     /// <param name="logger"></param>
     public ActorSystem(IServiceProvider? serviceProvider = null, ILogger? logger = null)
+        : this(serviceProvider, logger, null)
+    {
+    }
+
+    /// <summary>
+    /// Creates an actor system with options. Use it to give the actor system a clock, a dispatcher or a seed,
+    /// for example to run every actor under virtual time and a seeded scheduler.
+    /// </summary>
+    /// <param name="serviceProvider"></param>
+    /// <param name="logger"></param>
+    /// <param name="options">The options. <c>null</c> gives the same actor system as the constructor without options.</param>
+    public ActorSystem(IServiceProvider? serviceProvider, ILogger? logger, ActorSystemOptions? options)
     {
         this.serviceProvider = serviceProvider;
         this.logger = logger;
+
+        // These fields must be set before the scheduler and the first runner exist, because both read them
+        // when they are created.
+        timeProvider = options?.TimeProvider ?? TimeProvider.System;
+        dispatcher = options?.Dispatcher ?? ThreadPoolActorDispatcher.Instance;
+        customDispatcher = dispatcher is ThreadPoolActorDispatcher ? null : dispatcher;
+
+        Seed = options?.Seed;
+
+        if (Seed.HasValue)
+            seedSource = new(Seed.Value);
+
         this.scheduler = new(this, logger);
 
         Nobody = Spawn<NobodyActor, object>();
+    }
+
+    /// <summary>
+    /// Returns the name for an actor that was spawned without one. Without a seed, the name is a random GUID.
+    /// With a seed, the name is <c>$</c> and a counter for this actor system, so two runs that spawn the
+    /// same actors in the same order give the same names.
+    /// </summary>
+    /// <returns></returns>
+    internal string NextActorName()
+    {
+        if (seedSource is null)
+            return Guid.NewGuid().ToString();
+
+        long sequence = Interlocked.Increment(ref actorNameSequence);
+
+        return "$" + sequence.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Returns a new random number generator. Without a seed, the generator is not seeded. With a seed, each
+    /// generator gets its seed from one generator that <see cref="ActorSystemOptions.Seed"/> seeds, so two
+    /// runs that call this method in the same order get the same values. Actors that need random values in a
+    /// deterministic simulation can use it. The balancing router uses it.
+    /// </summary>
+    /// <returns></returns>
+    public Random CreateRandom()
+    {
+        if (seedSource is null)
+            return new();
+
+        lock (seedSource)
+            return new(seedSource.Next());
+    }
+
+    private TRepository TrackRepository<TRepository>(TRepository repository) where TRepository : IActorRepositoryRunnable
+    {
+        lock (repositoryOrder)
+            repositoryOrder.Add(repository);
+
+        return repository;
+    }
+
+    /// <summary>
+    /// Returns the repositories in the order that they were created.
+    /// </summary>
+    /// <returns></returns>
+    private IActorRepositoryRunnable[] SnapshotRepositories()
+    {
+        lock (repositoryOrder)
+            return repositoryOrder.ToArray();
     }
 
     /// <summary>
@@ -506,7 +621,7 @@ public sealed class ActorSystem : IDisposable
         where TActor : IActor<TRequest, TResponse> where TRequest : class where TResponse : class?
     {
         ActorRepository<TActor, TRequest, TResponse> repository = new(this, serviceProvider, logger);
-        return repository;
+        return TrackRepository(repository);
     }
 
     /// <summary>
@@ -539,7 +654,7 @@ public sealed class ActorSystem : IDisposable
         where TActor : IActor<TRequest> where TRequest : class
     {
         ActorRepository<TActor, TRequest> repository = new(this, serviceProvider, logger);
-        return repository;
+        return TrackRepository(repository);
     }
     
     /// <summary>
@@ -572,7 +687,7 @@ public sealed class ActorSystem : IDisposable
         where TActor : IActorAggregate<TRequest> where TRequest : class
     {
         ActorRepositoryAggregate<TActor, TRequest> repository = new(this, serviceProvider, logger);
-        return repository;
+        return TrackRepository(repository);
     }
 
     /// <summary>
@@ -605,7 +720,7 @@ public sealed class ActorSystem : IDisposable
         where TActor : IActorStruct<TRequest> where TRequest : struct
     {
         ActorRepositoryStruct<TActor, TRequest> repository = new(this, serviceProvider, logger);
-        return repository;
+        return TrackRepository(repository);
     }
 
     /// <summary>
@@ -633,7 +748,7 @@ public sealed class ActorSystem : IDisposable
         where TActor : IActorStruct<TRequest, TResponse> where TRequest : struct where TResponse : struct
     {
         ActorRepositoryStruct<TActor, TRequest, TResponse> repository = new(this, serviceProvider, logger);
-        return repository;
+        return TrackRepository(repository);
     }
     
     /// <summary>
@@ -666,7 +781,7 @@ public sealed class ActorSystem : IDisposable
         where TActor : IActorAggregate<TRequest, TResponse> where TRequest : class where TResponse : class?
     {
         ActorRepositoryAggregate<TActor, TRequest, TResponse> repository = new(this, serviceProvider, logger);
-        return repository;
+        return TrackRepository(repository);
     }
 
     /// <summary>
@@ -925,6 +1040,13 @@ public sealed class ActorSystem : IDisposable
 
     /// <summary>
     /// Waits for all the actors in the system to finish processing their messages.
+    ///
+    /// The safety limit of 11 seconds and the pause between checks use the process clock, not
+    /// <see cref="TimeProvider"/>. This method waits for the host, and actor code cannot see its timing. Under a
+    /// fake clock that only the host moves, a limit on that clock could never expire while the host waits here.
+    ///
+    /// With a <see cref="SimulationDispatcher"/>, each check first runs the queued work items on the calling
+    /// thread, because no other thread runs them.
     /// </summary>
     /// <returns></returns>
     public async Task Wait()
@@ -935,21 +1057,26 @@ public sealed class ActorSystem : IDisposable
 
         while (true)
         {
+            // A limit for each round, so an actor that sends to itself forever cannot keep this method
+            // from the timeout check below.
+            if (dispatcher is SimulationDispatcher simulation)
+                simulation.RunUntilIdle(maxSteps: 100_000);
+
             bool completed = true;
 
-            foreach (KeyValuePair<Type, Lazy<IActorRepositoryRunnable>> repository in repositories)
+            lock (repositoryOrder)
             {
-                Lazy<IActorRepositoryRunnable> lazyRepository = repository.Value;
-
-                if (!lazyRepository.IsValueCreated)
-                    continue;
-
-                // One scan per repository per round: the two separate checks enumerated every actor twice
-                // to rediscover almost the same state.
-                if (lazyRepository.Value.HasActivity(out pendingActorName, out processingName))
+                // Creation order, so the reported actor names do not depend on the hash order of the
+                // repository dictionary.
+                foreach (IActorRepositoryRunnable repository in repositoryOrder)
                 {
-                    completed = false;
-                    break;
+                    // One scan per repository per round: the two separate checks enumerated every actor twice
+                    // to rediscover almost the same state.
+                    if (repository.HasActivity(out pendingActorName, out processingName))
+                    {
+                        completed = false;
+                        break;
+                    }
                 }
             }
 
@@ -975,13 +1102,17 @@ public sealed class ActorSystem : IDisposable
     /// Signals all actors in every repository to stop accepting messages and waits up to
     /// <paramref name="maxWait"/> for in-flight processing to complete before returning.
     /// Call this before <see cref="Dispose"/> to ensure a clean, deterministic teardown.
+    /// The deadline uses <see cref="TimeProvider"/>.
     /// </summary>
     public async Task GracefulShutdownAll(TimeSpan maxWait)
     {
-        List<Task> tasks = new(repositories.Count);
+        IActorRepositoryRunnable[] snapshot = SnapshotRepositories();
+        List<Task> tasks = new(snapshot.Length);
 
-        foreach (KeyValuePair<Type, Lazy<IActorRepositoryRunnable>> kv in repositories)
-            tasks.Add(kv.Value.Value.GracefulShutdownAll(maxWait));
+        // Creation order, and each repository shuts its actors down in name order, so the shutdown hooks run
+        // in the same order in every run.
+        foreach (IActorRepositoryRunnable repository in snapshot)
+            tasks.Add(repository.GracefulShutdownAll(maxWait));
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
     }
@@ -993,12 +1124,14 @@ public sealed class ActorSystem : IDisposable
         // and PostShutdown hooks never run.
         scheduler.Dispose();
 
-        foreach (KeyValuePair<Type, Lazy<IActorRepositoryRunnable>> kv in repositories)
-        {
-            if (kv.Value.IsValueCreated)
-                kv.Value.Value.ShutdownAll();
-        }
+        // Creation order, and each repository shuts its actors down in name order, so the shutdown hooks run
+        // in the same order in every run.
+        foreach (IActorRepositoryRunnable repository in SnapshotRepositories())
+            repository.ShutdownAll();
 
         repositories.Clear();
+
+        lock (repositoryOrder)
+            repositoryOrder.Clear();
     }
 }

@@ -22,9 +22,10 @@ public class BalancingActor<[DynamicallyAccessedMembers(DynamicallyAccessedMembe
     public List<IActorRef<TActor, TRequest>> Instances => instances;
     
     /// <summary>
-    /// Random number generator
+    /// Random number generator for the start position of each search. It comes from
+    /// <see cref="ActorSystem.CreateRandom"/>, so an actor system with a seed gives the same sequence in each run.
     /// </summary>
-    private readonly Random random = new();
+    private readonly Random random;
 
     /// <summary>
     /// Constructor
@@ -40,6 +41,8 @@ public class BalancingActor<[DynamicallyAccessedMembers(DynamicallyAccessedMembe
             throw new NixieException("A router must have at least one routee.");
 
         this.context = context;
+
+        random = context.ActorSystem.CreateRandom();
 
         instances.Capacity = numberInstances;
 
@@ -61,6 +64,8 @@ public class BalancingActor<[DynamicallyAccessedMembers(DynamicallyAccessedMembe
             throw new NixieException("A router must have at least one routee.");
 
         this.context = context;
+
+        random = context.ActorSystem.CreateRandom();
 
         // Copied so a caller mutating its own list afterwards cannot race the router thread.
         this.instances = [.. instances];

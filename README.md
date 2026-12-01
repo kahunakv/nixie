@@ -43,6 +43,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the full results and for the method.
 - **Dependency injection:** actors can be constructed through `IServiceProvider`, including additional spawn arguments.
 - **Logging:** pass an `ILogger` to `ActorSystem` for framework logging.
 - **Wait support:** `ActorSystem.Wait()` waits until current actor queues finish processing.
+- **Deterministic simulation:** give the actor system a `TimeProvider`, a dispatcher and a seed to run every actor under virtual time and a seeded scheduler.
 - **Nullable enabled:** the library is built with nullable reference types enabled.
 
 ## Requirements
@@ -456,6 +457,48 @@ await system.Wait();
 ```
 
 This is useful in tests, command-line tools, and controlled shutdown flows.
+
+## Deterministic Simulation
+
+`ActorSystemOptions` lets a test host control time, scheduling, and the values that change from one run to the next.
+Every option is opt-in. An actor system without options behaves as before.
+
+```csharp
+using Microsoft.Extensions.Time.Testing;
+
+FakeTimeProvider clock = new();
+SimulationDispatcher dispatcher = new(seed: 42, oneMessagePerTurn: true);
+
+using ActorSystem system = new(null, null, new ActorSystemOptions
+{
+    TimeProvider = clock,
+    Dispatcher = dispatcher,
+    Seed = 42
+});
+
+IActorRef<CounterActor, string> counter = system.Spawn<CounterActor, string>("counter");
+
+counter.Send("increment");        // queued: no actor turn runs yet
+dispatcher.RunUntilIdle();        // runs the queued turns on this thread
+
+clock.Advance(TimeSpan.FromSeconds(1));  // timers fire only when the clock moves
+dispatcher.RunUntilIdle();
+```
+
+| Option | Effect |
+| --- | --- |
+| `TimeProvider` | Scheduler timers, `Ask` timeouts, and graceful shutdown deadlines use this clock. The default is `TimeProvider.System`. |
+| `Dispatcher` | Decides where actor turns run. The default, `ThreadPoolActorDispatcher`, uses the .NET thread pool. `SimulationDispatcher` keeps turns in a queue and runs them only when the host calls `RunNext()` or `RunUntilIdle()`. |
+| `Seed` | Unnamed actors get the names `$1`, `$2`, and so on, in place of random GUIDs. `ActorSystem.CreateRandom()` and the balancing router use generators seeded from it. |
+
+`SimulationDispatcher` runs work items in arrival order, or in a seeded random order when it has a seed.
+The messages of one actor always keep their order. With `oneMessagePerTurn: true`, each turn delivers one message (one batch for an aggregate actor), so the seed can interleave the messages of different actors one by one.
+
+The dispatcher is also a `SynchronizationContext`. An `await` inside actor code continues through the same queue, so an actor that awaits an `Ask` to another actor stays on the host thread.
+Code that uses `ConfigureAwait(false)` or `Task.Run` still continues on the thread pool.
+Actor code that needs time or random values must take them from `system.TimeProvider` and `system.CreateRandom()`.
+
+`ActorSystem.Wait()` pumps a `SimulationDispatcher` on the calling thread. Its own 11-second safety limit uses the process clock, because a limit on a fake clock could never expire while the host waits.
 
 ## Logging
 

@@ -15,6 +15,13 @@ public sealed class ActorRunnerAggregate<TActor, TRequest> : IThreadPoolWorkItem
 
     private readonly ILogger? logger;
 
+    // Null when turns go to the thread pool (see ActorSystem.CustomDispatcher), so the default path makes
+    // no interface call.
+    private readonly IActorDispatcher? dispatcher;
+
+    // True when the dispatcher asks for one message (one batch for an aggregate actor) per turn.
+    private readonly bool oneMessagePerTurn;
+
     private readonly int? maxInboxSize;
 
     private const int LargeBatchCapacityThreshold = 4096;
@@ -75,6 +82,8 @@ public sealed class ActorRunnerAggregate<TActor, TRequest> : IThreadPoolWorkItem
     public ActorRunnerAggregate(ActorSystem actorSystem, ILogger? logger, string name, int? maxInboxSize = null)
     {
         this.actorSystem = actorSystem;
+        this.dispatcher = actorSystem.CustomDispatcher;
+        this.oneMessagePerTurn = actorSystem.Dispatcher.OneMessagePerTurn;
         this.logger = logger;
         this.maxInboxSize = maxInboxSize;
 
@@ -91,6 +100,17 @@ public sealed class ActorRunnerAggregate<TActor, TRequest> : IThreadPoolWorkItem
     void IThreadPoolWorkItem.Execute()
     {
         _ = DeliverMessages();
+    }
+
+    /// <summary>
+    /// Starts a new turn. The caller won the idle latch, so no other turn is queued or in progress.
+    /// </summary>
+    private void ScheduleTurn()
+    {
+        if (dispatcher is null)
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        else
+            dispatcher.Schedule(this);
     }
 
     /// <summary>
@@ -122,7 +142,7 @@ public sealed class ActorRunnerAggregate<TActor, TRequest> : IThreadPoolWorkItem
         // Queued to the pool to keep the drain loop off the sender's thread (a direct call would run
         // Receive synchronously up to its first await on the caller); see IThreadPoolWorkItem.Execute.
         if (1 == Interlocked.Exchange(ref processing, 0))
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            ScheduleTurn();
 
         // If Shutdown() raced with the admission check above, the message may have been enqueued
         // after the shutdown sweep; sweep again so the pending count stays accurate.
@@ -188,7 +208,7 @@ public sealed class ActorRunnerAggregate<TActor, TRequest> : IThreadPoolWorkItem
 
         try
         {
-            await drained.Task.WaitAsync(maxWait);
+            await drained.Task.WaitAsync(maxWait, actorSystem.TimeProvider);
             drainedInTime = true;
         }
         catch (TimeoutException)
@@ -270,6 +290,9 @@ public sealed class ActorRunnerAggregate<TActor, TRequest> : IThreadPoolWorkItem
                         TrimBatchListIfNeeded(lastBatchSize);
                     }
 
+                    if (oneMessagePerTurn)
+                        break;
+
                 } while (!inbox.IsEmpty);
 
                 Interlocked.Exchange(ref processing, 1);
@@ -278,7 +301,17 @@ public sealed class ActorRunnerAggregate<TActor, TRequest> : IThreadPoolWorkItem
                     break;
 
                 if (Interlocked.Exchange(ref processing, 0) == 1)
+                {
+                    // One message per turn: give the rest of the mailbox to a new turn, so the dispatcher
+                    // can run other work first.
+                    if (oneMessagePerTurn)
+                    {
+                        ScheduleTurn();
+                        break;
+                    }
+
                     continue;
+                }
 
                 break;
             }
