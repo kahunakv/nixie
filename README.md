@@ -48,10 +48,10 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the full results and for the method.
 
 ## Requirements
 
-- .NET SDK 8.0 or later
+- .NET SDK 11.0 or later to build the repository
 - C# nullable reference types are recommended
 
-The package targets `net8.0`.
+The package targets `net10.0` and `net11.0`. Applications must run on .NET 10 or later.
 
 ## Installation
 

@@ -4,27 +4,31 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
-jobs:  
+jobs:
   Nixie-Tests:
     runs-on: ubuntu-latest
-    env:      
+    env:
       GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
-      GIT_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}      
+      GIT_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
     steps:
       - name: Check out repository code
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2      
+          fetch-depth: 2
       - name: Install .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
-            9.0.x      
-      - name: Run Tests 
-        run: (cd Nixie.Tests && dotnet test -l "console;verbosity=detailed")      
+            10.0.x
+            11.0.x
+      - name: Run Tests
+        run: (cd Nixie.Tests && dotnet test -l "console;verbosity=detailed")
 
   Nixie-Trim-Tests:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        framework: [ net10.0, net11.0 ]
     steps:
       - name: Check out repository code
         uses: actions/checkout@v4
@@ -32,8 +36,9 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
-            9.0.x
+            10.0.x
+            11.0.x
       - name: Publish trimmed app
-        run: dotnet publish Nixie.TrimTests -c Release -r linux-x64 -o trim-out
+        run: dotnet publish Nixie.TrimTests -c Release -f ${{ matrix.framework }} -r linux-x64 -o trim-out
       - name: Run trimmed app
         run: ./trim-out/Nixie.TrimTests
