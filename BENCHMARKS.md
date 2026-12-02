@@ -21,8 +21,9 @@ dotnet run --project Nixie.Benchmarks -c Release
 
 | Item | Value |
 | --- | --- |
-| Processor | Apple Arm64, 8 logical cores |
-| Runtime | .NET 8.0.8 |
+| Processor | Apple M3 (Arm64), 8 logical cores |
+| Runtime | .NET 11.0.0 |
+| Nixie build | `net11.0` target, runtime async on |
 | Garbage collector | Workstation, non-concurrent |
 | Handler | One counter increment per message |
 | Trials | 2 |
@@ -36,10 +37,10 @@ One producer thread sends 2,000,000 messages. The elapsed time covers the admiss
 
 | Actor type | Trial 1 (msg/s) | Trial 2 (msg/s) | ns/msg |
 | --- | --- | --- | --- |
-| Struct actor, `Send` | 20,075,564 | 21,462,198 | ~48 |
-| Reply actor, `TrySend` | 17,820,452 | 17,848,426 | ~56 |
-| Aggregate actor, `Send` | 16,124,221 | 17,580,547 | ~59 |
-| Class actor, `Send` | 14,108,860 | 14,690,091 | ~70 |
+| Struct actor, `Send` | 33,693,063 | 39,953,893 | ~27 |
+| Class actor, `Send` | 27,839,256 | 33,103,101 | ~33 |
+| Aggregate actor, `Send` | 25,235,829 | 26,858,833 | ~38 |
+| Reply actor, `TrySend` | 22,056,310 | 22,125,632 | ~45 |
 
 The struct actor is the fastest actor type. Its message never boxes.
 
@@ -49,16 +50,16 @@ One producer thread sends 2,000,000 messages through a router with 4 routees.
 
 | Router | Trial 1 (msg/s) | Trial 2 (msg/s) |
 | --- | --- | --- |
-| Consistent hash, struct message | 5,820,790 | 3,839,369 |
-| Consistent hash, class message | 4,531,661 | 3,678,850 |
-| Round robin, struct message | 3,255,525 | 4,003,631 |
-| Round robin, class message | 3,217,611 | 2,971,272 |
-| Balancing, class message | 2,883,326 | 2,630,855 |
+| Consistent hash, struct message | 4,501,665 | 4,653,916 |
+| Consistent hash, class message | 4,366,812 | 4,512,029 |
+| Round robin, struct message | 4,165,122 | 3,847,196 |
+| Balancing, class message | 3,119,915 | 2,953,255 |
+| Round robin, class message | 3,128,722 | 2,823,481 |
 
-A router costs about 4 times the direct rate. The router is itself an actor, so each message takes two hops.
+A router rate is 7 to 10 times lower than the direct rate. The router is itself an actor, so each message takes two hops.
 
-The spread between the two trials is wide. The gap between the round-robin router and the
-consistent-hash router is inside that spread. Do not treat that gap as real without more trials.
+The consistent-hash router was faster than the round-robin router in both trials.
+Two trials are not enough to confirm that this gap is real.
 
 ## Many Producer Threads
 
@@ -66,11 +67,13 @@ Eight producer threads send 2,000,000 messages in total.
 
 | Scenario | Trial 1 (msg/s) | Trial 2 (msg/s) |
 | --- | --- | --- |
-| Single class actor | 5,289,469 | 4,838,326 |
-| Round-robin router, 4 routees | 3,427,054 | 4,224,177 |
-| Consistent-hash router, 4 routees | 3,437,924 | 3,785,812 |
+| Single class actor | 9,002,873 | 5,134,155 |
+| Round-robin router, 4 routees | 4,067,666 | 3,194,826 |
+| Consistent-hash router, 4 routees | 3,549,556 | 3,818,419 |
 
 More producer threads lower the single-actor rate. The inbox becomes a contention point.
+
+The spread between the two trials of the single class actor is wide. Do not use one trial alone.
 
 ## Request And Response Round Trips
 
@@ -78,12 +81,12 @@ The harness sends 100,000 asks. A batch of 64 in flight issues 64 asks, then awa
 
 | Scenario | Trial 1 (msg/s) | Trial 2 (msg/s) | Latency |
 | --- | --- | --- | --- |
-| Aggregate actor, 64 in flight | 3,129,205 | 3,090,980 | — |
-| Class actor, 64 in flight | 2,351,409 | 2,551,483 | — |
-| Round-robin router, 64 in flight | 1,454,878 | 1,454,799 | — |
-| Struct actor, one at a time | 555,493 | 625,212 | ~1.7 µs |
-| Class actor, `TryAskPooled`, one at a time | 519,241 | 548,481 | ~1.9 µs |
-| Class actor, `Ask`, one at a time | 514,341 | 557,454 | ~1.9 µs |
+| Aggregate actor, 64 in flight | 3,668,190 | 4,382,159 | — |
+| Class actor, 64 in flight | 3,509,178 | 3,260,738 | — |
+| Round-robin router, 64 in flight | 1,426,361 | 1,613,002 | — |
+| Struct actor, one at a time | 509,511 | 740,397 | ~1.6 µs |
+| Class actor, `Ask`, one at a time | 597,308 | 576,063 | ~1.7 µs |
+| Class actor, `TryAskPooled`, one at a time | 437,962 | 544,522 | ~2.0 µs |
 
 A serial ask measures latency, not a throughput ceiling. The actor wakes once per message.
 
@@ -95,3 +98,4 @@ The aggregate actor leads the pipelined rows. It replies to a whole batch per ca
    The rate is end to end. It is not a steady-state rate under a paced load.
 2. The handler does no work. A real handler hides part of the framework cost.
 3. Two trials are not enough for a small difference. Repeat the run on your own hardware.
+4. The machine was not idle during these trials. The 1-minute load average was about 3 before each trial.

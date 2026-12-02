@@ -14,13 +14,13 @@ Actors process messages asynchronously and encapsulate their own state. Callers 
 
 ## Performance At A Glance
 
-On an 8-core Apple Arm64 machine with .NET 8, one Nixie actor processes:
+On an 8-core Apple Arm64 machine with .NET 11, one Nixie actor processes:
 
-- **14M messages per second** with a class message and `Send`.
-- **20M messages per second** with a struct message and `Send`.
+- **30M messages per second** with a class message and `Send`.
+- **37M messages per second** with a struct message and `Send`.
 - **3M to 5M messages per second** through a router with 4 routees.
-- **2.4M round trips per second** with `Ask` and 64 requests in flight.
-- **~1.9 µs per round trip** with `Ask` one request at a time.
+- **3.4M round trips per second** with `Ask` and 64 requests in flight.
+- **~1.7 µs per round trip** with `Ask` one request at a time.
 
 Your own numbers depend on your hardware and on the work your handler does.
 See [BENCHMARKS.md](BENCHMARKS.md) for the full results and for the method.
