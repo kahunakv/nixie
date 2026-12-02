@@ -51,7 +51,10 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the full results and for the method.
 - .NET SDK 11.0 or later to build the repository
 - C# nullable reference types are recommended
 
-The package targets `net10.0` and `net11.0`. Applications must run on .NET 10 or later.
+The package targets `net10.0`, `net11.0` and `net11.0-browser`. Applications must run on .NET 10 or later.
+The `net11.0` assembly is compiled with runtime async. A `net11.0-browser` app (browser-wasm) gets the
+`net11.0-browser` assembly, which keeps compiler-generated state machines, because the Mono runtime of
+browser-wasm has no runtime async.
 
 ## Installation
 

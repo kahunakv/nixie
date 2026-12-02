@@ -5,11 +5,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>true</IsPackable>
-    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <!-- net11.0-browser has the same code as net11.0, compiled without runtime async. See the
+         runtime async property group below. -->
+    <TargetFrameworks>net10.0;net11.0;net11.0-browser</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Nixie</PackageId>
-    <Version>2.0.0</Version>
+    <Version>2.0.1</Version>
     <Description>A Lightweight Actor Model Implementation for C#/.NET</Description>
     <Authors>Andres Gutierrez</Authors>
     <Company>Andres Gutierrez</Company>    
@@ -36,8 +38,12 @@
     Runtime async: from .NET 11 the compiler can emit async methods for the runtime to suspend and
     resume, and not as compiler-generated state machines. The .NET 11 SDK does not turn it on by
     default, so this sets it for net11.0 and any later target. The net10.0 target stays on state machines.
+    The browser target stays on state machines too. A browser-wasm app runs on the Mono runtime, which
+    has no runtime async: with only a net11.0 assembly in the package, a net11.0-browser app gets the
+    runtime async build, and Mono throws InvalidProgramException at the first actor turn. A
+    net10.0-browser app gets the net10.0 assembly, so it needs no browser target.
   -->
-  <PropertyGroup Condition="'$(NixieNet11OrLater)' == 'true'">
+  <PropertyGroup Condition="'$(NixieNet11OrLater)' == 'true' And !$(TargetFramework.EndsWith('-browser'))">
     <Features>$(Features);runtime-async=on</Features>
   </PropertyGroup>
 
